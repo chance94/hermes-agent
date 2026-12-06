@@ -197,3 +197,20 @@ def test_sub_floor_miss_gaps_are_noise_not_a_learned_lifetime(home, monkeypatch)
     _obs("qwen/qwen4", explicit=False, write=0, gap=1200, tier=1800)
     _obs("qwen/qwen4", explicit=False, write=0, gap=1300, tier=1800)
     assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) == "lifetime:1200"
+
+
+def test_a_legacy_store_with_sub_tier_replay_hits_heals(home, monkeypatch):
+    """A store written by the old build carries keep-alive hits *below* the tier — the warmer fires at
+    5/6 of it, so ~1500 s on an 1800 s tier. The artefact guard alone leaves ``longest_hit`` at 1500.6
+    and learning still dead; the read side must exclude the whole replay band, not just hits past the
+    tier."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    key = routes.route_key("nous", _NOUS, "qwen/qwen4", False)
+    legacy = {
+        "reads": 40, "attempts": 8, "write_on_hit": 0, "samples": 48, "longest_hit": 1500.6,
+        "hit_gaps": [1500.0, 1500.6, 34286.4, 280520.1, 35617.4, 1.0],
+        "miss_gaps": [1203.7, 45.6], "miss_gaps_sessions": ["s1", "s2"],
+        "write_on_hit_gaps": [], "write_on_hit_gaps_sessions": [], "updated": _T0,
+    }
+    routes._save(routes._path(), {key: legacy})
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) == "short-lived"

@@ -206,13 +206,14 @@ def _entry(key: str, now: float) -> dict[str, Any]:
 def learned_lifetime(entry: dict[str, Any], tier_s: float) -> Optional[float]:
     """The shortest miss gap past the longest hit ever seen and under the tier, when >= 2 such misses
     from >= 2 sessions agree; else None."""
-    longest_hit = max([float(entry.get("longest_hit") or 0.0), *(entry.get("hit_gaps") or ())])
-    # Ignore a hit recorded at/after the tier: a store written by an older build (or before the
-    # write-side guard) can carry ``longest_hit >= tier_s``, which no miss gap can ever exceed while
-    # staying under the tier — learning would be dead for the route forever. Such a hit is not a real
-    # in-lifetime read, so it must not set the lower bound.
-    if longest_hit >= tier_s:
-        longest_hit = max([g for g in (entry.get("hit_gaps") or ()) if g < tier_s] or [0.0])
+    # A hit at/after the warmer's own period (5/6 of the tier) is indistinguishable from a keep-alive
+    # refresh, and one past the tier is an artefact outright: neither is a genuine in-lifetime read, so
+    # neither sets the lower bound. Excluding the whole replay band (not just hits past the tier) heals
+    # legacy stores whose sub-tier keep-alive hits — e.g. 1500 s on an 1800 s tier — would otherwise
+    # keep learning dead after the artefact guard heals everything else.
+    replay_band = tier_s * 5 / 6
+    seen_hits = [float(entry.get("longest_hit") or 0.0), *(entry.get("hit_gaps") or ())]
+    longest_hit = max([g for g in seen_hits if g < replay_band] or [0.0])
     gaps = list(entry.get("miss_gaps") or ())
     keep = [g >= MIN_MISS_GAP_SECONDS and longest_hit < g < tier_s for g in gaps]
     early = [g for g, k in zip(gaps, keep) if k]
