@@ -46,6 +46,11 @@ EXPIRY_SECONDS = 7 * 24 * 3600
 MIN_SAMPLES = 2
 #: A learned lifetime whose keep-alive would be due sooner than this is not worth warming.
 MIN_LEARNED_FIRE_SECONDS = 60.0
+#: Seconds-scale miss gaps are routing / prefix jitter, not cache death. They must not teach a
+#: lifetime: a sub-30 s "lifetime" is noise that would read as ``short-lived`` and wrongly suppress
+#: warming for a cache that is really fine. Deliberately under the 40-45 s case ``_rule`` still treats
+#: as genuinely short-lived, so that contract is preserved.
+MIN_MISS_GAP_SECONDS = 30.0
 #: A hit whose write matches its read within this share re-wrote the very prefix it read (Gemini on Nous:
 #: read 8,582 and write 8,582 on every call), not a new tail of a different size.
 _SAME_PREFIX_SHARE = 0.05
@@ -171,7 +176,7 @@ def observe(*, provider: str, base_url: str, model: str, explicit: bool, read: i
                 # different entry). Recording it as the "longest hit" makes ``longest_hit < g < tier_s``
                 # unsatisfiable forever and silently kills the route's learned lifetime, so only genuine
                 # in-lifetime hits raise the lower bound.
-                if gap_s is not None and (tier_s is None or gap_s < tier_s):
+                if gap_s is not None and not replay and (tier_s is None or gap_s < tier_s):
                     _push(entry, "hit_gaps", gap_s)
                     entry["longest_hit"] = max(float(entry.get("longest_hit") or 0.0), round(gap_s, 1))
                 if replay and abs(write - read) <= _SAME_PREFIX_SHARE * read:
@@ -209,7 +214,7 @@ def learned_lifetime(entry: dict[str, Any], tier_s: float) -> Optional[float]:
     if longest_hit >= tier_s:
         longest_hit = max([g for g in (entry.get("hit_gaps") or ()) if g < tier_s] or [0.0])
     gaps = list(entry.get("miss_gaps") or ())
-    keep = [longest_hit < g < tier_s for g in gaps]
+    keep = [g >= MIN_MISS_GAP_SECONDS and longest_hit < g < tier_s for g in gaps]
     early = [g for g, k in zip(gaps, keep) if k]
     if len(early) < MIN_SAMPLES or _sessions(entry, "miss_gaps", keep) < MIN_SAMPLES:
         return None

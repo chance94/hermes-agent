@@ -173,3 +173,27 @@ def test_an_already_poisoned_store_heals_at_read(home, monkeypatch):
     }
     routes._save(routes._path(), {key: poisoned})
     assert routes.rule_for("nous", _NOUS, "deepseek/deepseek-v4.1-flash-1017", False, tier_s=1800) == "lifetime:1200"
+
+
+def test_a_replay_keep_alive_does_not_raise_the_longest_hit(home, monkeypatch):
+    """The warmer fires at 5/6 of the tier, so its own keep-alive manufactures a hit at ~1500 s on an
+    1800 s tier. A forced refresh proves the cache was alive when we touched it, not that it survives on
+    its own, so it must not set the lower bound that learning compares miss gaps against."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    _obs("qwen/qwen4", explicit=False, read=5000, write=5000, gap=1500, tier=1800, replay=True)  # warmer's refresh
+    _obs("qwen/qwen4", explicit=False, write=0, gap=1200, tier=1800)
+    _obs("qwen/qwen4", explicit=False, write=0, gap=1300, tier=1800)
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) == "lifetime:1200"
+
+
+def test_sub_floor_miss_gaps_are_noise_not_a_learned_lifetime(home, monkeypatch):
+    """Seconds-scale miss gaps are routing / prefix jitter, not cache death: they must not teach a
+    lifetime (which would read as 'short-lived'), while genuine multi-minute gaps still do."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    _obs("qwen/qwen4", explicit=False, read=5000, gap=1, tier=1800)  # a genuine tiny hit
+    for gap in (5, 6, 12):  # jitter well under the floor
+        _obs("qwen/qwen4", explicit=False, write=0, gap=gap, tier=1800)
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) is None
+    _obs("qwen/qwen4", explicit=False, write=0, gap=1200, tier=1800)
+    _obs("qwen/qwen4", explicit=False, write=0, gap=1300, tier=1800)
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) == "lifetime:1200"
