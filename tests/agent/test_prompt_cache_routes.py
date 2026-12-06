@@ -230,3 +230,15 @@ def test_the_replay_window_leaves_a_genuine_short_tier_hit_alone(home, monkeypat
     # the keep-alive the warmer itself sent, on the fire moment, teaches nothing either
     _obs("anthropic/claude-sonnet-5.5", read=900, write=0, gap=250.0, tier=300.0, replay=True, session="warm")
     assert routes.rule_for("nous", _NOUS, "anthropic/claude-sonnet-5.5", True, tier_s=300) is None
+
+
+def test_a_hit_inside_the_wake_slack_window_is_still_the_keep_alive(home, monkeypatch):
+    """The window's floor is 10 s, not 5: the gap is send-to-send (the clock measures from the request's
+    ``sent_at``), so only the timer's wake slack under load moves a real keep-alive off the fire moment.
+    A hit 8 s past it — 258 s on a 300 s tier — is still the refresh and must not set the bound, or the
+    same 40-45 s jitter below reads as the lifetime."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    _obs("qwen/qwen4", read=900, write=0, gap=258.0, tier=300.0)
+    for gap in (40.0, 45.0):
+        _obs("qwen/qwen4", write=0, gap=gap, tier=300.0)
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", True, tier_s=300) == "short-lived"

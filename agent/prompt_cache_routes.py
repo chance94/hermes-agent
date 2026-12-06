@@ -55,8 +55,12 @@ MIN_MISS_GAP_SECONDS = 30.0
 #: keep-alive refresh it sent, not evidence of how long the cache lives. The exclusion is a window and
 #: not the whole upper sixth of the tier: on a 5 min tier the upper sixth is 50 s wide, so excluding it
 #: would drop a genuine 280 s hit and promote 40 s jitter into a ``short-lived`` verdict.
+#: The floor is 10 s because the gap is send-to-send (``prompt_cache_clock`` measures from
+#: ``attempt["sent_at"]``, so the keep-alive's own round trip cancels), which leaves only the timer's
+#: wake slack under load — and a leaked artefact re-poisons ``longest_hit`` for good, while a genuine
+#: hit discarded near the fire moment only leaves the bound where it already was.
 _REPLAY_WINDOW_SHARE = 0.02
-_REPLAY_WINDOW_MIN_SECONDS = 5.0
+_REPLAY_WINDOW_MIN_SECONDS = 10.0
 #: A hit whose write matches its read within this share re-wrote the very prefix it read (Gemini on Nous:
 #: read 8,582 and write 8,582 on every call), not a new tail of a different size.
 _SAME_PREFIX_SHARE = 0.05
