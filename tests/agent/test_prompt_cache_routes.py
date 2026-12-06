@@ -202,8 +202,8 @@ def test_sub_floor_miss_gaps_are_noise_not_a_learned_lifetime(home, monkeypatch)
 def test_a_legacy_store_with_sub_tier_replay_hits_heals(home, monkeypatch):
     """A store written by the old build carries keep-alive hits *below* the tier — the warmer fires at
     5/6 of it, so ~1500 s on an 1800 s tier. The artefact guard alone leaves ``longest_hit`` at 1500.6
-    and learning still dead; the read side must exclude the whole replay band, not just hits past the
-    tier."""
+    and learning still dead; the read side must exclude hits on the warmer's fire moment, not just hits
+    past the tier."""
     monkeypatch.setattr(routes.time, "time", lambda: _T0)
     key = routes.route_key("nous", _NOUS, "qwen/qwen4", False)
     legacy = {
@@ -214,3 +214,19 @@ def test_a_legacy_store_with_sub_tier_replay_hits_heals(home, monkeypatch):
     }
     routes._save(routes._path(), {key: legacy})
     assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) == "short-lived"
+
+
+def test_the_replay_window_leaves_a_genuine_short_tier_hit_alone(home, monkeypatch):
+    """On a 5 min tier the warmer fires at 250 s, and excluding the whole upper sixth of the tier would
+    discard [250, 300) — 50 s wide. A genuine 280 s hit discarded there leaves 40-45 s jitter as the
+    learned lifetime, which reads as ``short-lived`` and switches warming off for a healthy cache. The
+    exclusion is a window around the deterministic fire moment, so a hit 30 s past it still counts and
+    a hit on it (the keep-alive) does not."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    _obs("anthropic/claude-sonnet-5.5", read=900, write=0, gap=280.0, tier=300.0)  # genuine, 30 s past the fire moment
+    for gap in (40.0, 45.0):  # jitter misses from two sessions: not a lifetime once a real hit is known
+        _obs("anthropic/claude-sonnet-5.5", write=0, gap=gap, tier=300.0)
+    assert routes.rule_for("nous", _NOUS, "anthropic/claude-sonnet-5.5", True, tier_s=300) is None
+    # the keep-alive the warmer itself sent, on the fire moment, teaches nothing either
+    _obs("anthropic/claude-sonnet-5.5", read=900, write=0, gap=250.0, tier=300.0, replay=True, session="warm")
+    assert routes.rule_for("nous", _NOUS, "anthropic/claude-sonnet-5.5", True, tier_s=300) is None

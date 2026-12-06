@@ -51,6 +51,12 @@ MIN_LEARNED_FIRE_SECONDS = 60.0
 #: warming for a cache that is really fine. Deliberately under the 40-45 s case ``_rule`` still treats
 #: as genuinely short-lived, so that contract is preserved.
 MIN_MISS_GAP_SECONDS = 30.0
+#: A hit this close to the warmer's own fire moment (``cache_warming_delay_s``, 5/6 of the tier) is the
+#: keep-alive refresh it sent, not evidence of how long the cache lives. The exclusion is a window and
+#: not the whole upper sixth of the tier: on a 5 min tier the upper sixth is 50 s wide, so excluding it
+#: would drop a genuine 280 s hit and promote 40 s jitter into a ``short-lived`` verdict.
+_REPLAY_WINDOW_SHARE = 0.02
+_REPLAY_WINDOW_MIN_SECONDS = 5.0
 #: A hit whose write matches its read within this share re-wrote the very prefix it read (Gemini on Nous:
 #: read 8,582 and write 8,582 on every call), not a new tail of a different size.
 _SAME_PREFIX_SHARE = 0.05
@@ -206,14 +212,20 @@ def _entry(key: str, now: float) -> dict[str, Any]:
 def learned_lifetime(entry: dict[str, Any], tier_s: float) -> Optional[float]:
     """The shortest miss gap past the longest hit ever seen and under the tier, when >= 2 such misses
     from >= 2 sessions agree; else None."""
-    # A hit at/after the warmer's own period (5/6 of the tier) is indistinguishable from a keep-alive
-    # refresh, and one past the tier is an artefact outright: neither is a genuine in-lifetime read, so
-    # neither sets the lower bound. Excluding the whole replay band (not just hits past the tier) heals
-    # legacy stores whose sub-tier keep-alive hits — e.g. 1500 s on an 1800 s tier — would otherwise
-    # keep learning dead after the artefact guard heals everything else.
-    replay_band = tier_s * 5 / 6
+    # A hit on the warmer's own fire moment is indistinguishable from the keep-alive refresh it sent,
+    # and one past the tier is an artefact outright: neither is a genuine in-lifetime read, so neither
+    # sets the lower bound. The exclusion is a WINDOW around that moment, not the whole upper sixth of
+    # the tier: the fire moment is deterministic (``cache_warming_delay_s``), but the upper sixth is
+    # 50 s wide on a 5 min tier, and discarding it there drops a genuine 280 s hit so that 40-45 s
+    # jitter becomes the learned lifetime -- which reads as ``short-lived`` and switches warming off
+    # for a cache that is really fine. The window still heals legacy stores, whose keep-alive hits sit
+    # within a second of the fire moment (1500.0 and 1500.6 on an 1800 s tier).
+    from agent.prompt_cache_lifecycle import cache_warming_delay_s
+
+    delay = cache_warming_delay_s(tier_s) or tier_s * 5 / 6
+    window = max(_REPLAY_WINDOW_MIN_SECONDS, tier_s * _REPLAY_WINDOW_SHARE)
     seen_hits = [float(entry.get("longest_hit") or 0.0), *(entry.get("hit_gaps") or ())]
-    longest_hit = max([g for g in seen_hits if g < replay_band] or [0.0])
+    longest_hit = max([g for g in seen_hits if g < tier_s and abs(g - delay) > window] or [0.0])
     gaps = list(entry.get("miss_gaps") or ())
     keep = [g >= MIN_MISS_GAP_SECONDS and longest_hit < g < tier_s for g in gaps]
     early = [g for g, k in zip(gaps, keep) if k]
