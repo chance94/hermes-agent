@@ -173,3 +173,72 @@ def test_an_already_poisoned_store_heals_at_read(home, monkeypatch):
     }
     routes._save(routes._path(), {key: poisoned})
     assert routes.rule_for("nous", _NOUS, "deepseek/deepseek-v4.1-flash-1017", False, tier_s=1800) == "lifetime:1200"
+
+
+def test_a_replay_keep_alive_does_not_raise_the_longest_hit(home, monkeypatch):
+    """The warmer fires at 5/6 of the tier, so its own keep-alive manufactures a hit at ~1500 s on an
+    1800 s tier. A forced refresh proves the cache was alive when we touched it, not that it survives on
+    its own, so it must not set the lower bound that learning compares miss gaps against."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    _obs("qwen/qwen4", explicit=False, read=5000, write=5000, gap=1500, tier=1800, replay=True)  # warmer's refresh
+    _obs("qwen/qwen4", explicit=False, write=0, gap=1200, tier=1800)
+    _obs("qwen/qwen4", explicit=False, write=0, gap=1300, tier=1800)
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) == "lifetime:1200"
+
+
+def test_sub_floor_miss_gaps_are_noise_not_a_learned_lifetime(home, monkeypatch):
+    """Seconds-scale miss gaps are routing / prefix jitter, not cache death: they must not teach a
+    lifetime (which would read as 'short-lived'), while genuine multi-minute gaps still do."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    _obs("qwen/qwen4", explicit=False, read=5000, gap=1, tier=1800)  # a genuine tiny hit
+    for gap in (5, 6, 12):  # jitter well under the floor
+        _obs("qwen/qwen4", explicit=False, write=0, gap=gap, tier=1800)
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) is None
+    _obs("qwen/qwen4", explicit=False, write=0, gap=1200, tier=1800)
+    _obs("qwen/qwen4", explicit=False, write=0, gap=1300, tier=1800)
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) == "lifetime:1200"
+
+
+def test_a_legacy_store_with_sub_tier_replay_hits_heals(home, monkeypatch):
+    """A store written by the old build carries keep-alive hits *below* the tier — the warmer fires at
+    5/6 of it, so ~1500 s on an 1800 s tier. The artefact guard alone leaves ``longest_hit`` at 1500.6
+    and learning still dead; the read side must exclude hits on the warmer's fire moment, not just hits
+    past the tier."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    key = routes.route_key("nous", _NOUS, "qwen/qwen4", False)
+    legacy = {
+        "reads": 40, "attempts": 8, "write_on_hit": 0, "samples": 48, "longest_hit": 1500.6,
+        "hit_gaps": [1500.0, 1500.6, 34286.4, 280520.1, 35617.4, 1.0],
+        "miss_gaps": [1203.7, 45.6], "miss_gaps_sessions": ["s1", "s2"],
+        "write_on_hit_gaps": [], "write_on_hit_gaps_sessions": [], "updated": _T0,
+    }
+    routes._save(routes._path(), {key: legacy})
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", False, tier_s=1800) == "short-lived"
+
+
+def test_the_replay_window_leaves_a_genuine_short_tier_hit_alone(home, monkeypatch):
+    """On a 5 min tier the warmer fires at 250 s, and excluding the whole upper sixth of the tier would
+    discard [250, 300) — 50 s wide. A genuine 280 s hit discarded there leaves 40-45 s jitter as the
+    learned lifetime, which reads as ``short-lived`` and switches warming off for a healthy cache. The
+    exclusion is a window around the deterministic fire moment, so a hit 30 s past it still counts and
+    a hit on it (the keep-alive) does not."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    _obs("anthropic/claude-sonnet-5.5", read=900, write=0, gap=280.0, tier=300.0)  # genuine, 30 s past the fire moment
+    for gap in (40.0, 45.0):  # jitter misses from two sessions: not a lifetime once a real hit is known
+        _obs("anthropic/claude-sonnet-5.5", write=0, gap=gap, tier=300.0)
+    assert routes.rule_for("nous", _NOUS, "anthropic/claude-sonnet-5.5", True, tier_s=300) is None
+    # the keep-alive the warmer itself sent, on the fire moment, teaches nothing either
+    _obs("anthropic/claude-sonnet-5.5", read=900, write=0, gap=250.0, tier=300.0, replay=True, session="warm")
+    assert routes.rule_for("nous", _NOUS, "anthropic/claude-sonnet-5.5", True, tier_s=300) is None
+
+
+def test_a_hit_inside_the_wake_slack_window_is_still_the_keep_alive(home, monkeypatch):
+    """The window's floor is 10 s, not 5: the gap is send-to-send (the clock measures from the request's
+    ``sent_at``), so only the timer's wake slack under load moves a real keep-alive off the fire moment.
+    A hit 8 s past it — 258 s on a 300 s tier — is still the refresh and must not set the bound, or the
+    same 40-45 s jitter below reads as the lifetime."""
+    monkeypatch.setattr(routes.time, "time", lambda: _T0)
+    _obs("qwen/qwen4", read=900, write=0, gap=258.0, tier=300.0)
+    for gap in (40.0, 45.0):
+        _obs("qwen/qwen4", write=0, gap=gap, tier=300.0)
+    assert routes.rule_for("nous", _NOUS, "qwen/qwen4", True, tier_s=300) == "short-lived"

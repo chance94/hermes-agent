@@ -46,6 +46,21 @@ EXPIRY_SECONDS = 7 * 24 * 3600
 MIN_SAMPLES = 2
 #: A learned lifetime whose keep-alive would be due sooner than this is not worth warming.
 MIN_LEARNED_FIRE_SECONDS = 60.0
+#: Seconds-scale miss gaps are routing / prefix jitter, not cache death. They must not teach a
+#: lifetime: a sub-30 s "lifetime" is noise that would read as ``short-lived`` and wrongly suppress
+#: warming for a cache that is really fine. Deliberately under the 40-45 s case ``_rule`` still treats
+#: as genuinely short-lived, so that contract is preserved.
+MIN_MISS_GAP_SECONDS = 30.0
+#: A hit this close to the warmer's own fire moment (``cache_warming_delay_s``, 5/6 of the tier) is the
+#: keep-alive refresh it sent, not evidence of how long the cache lives. The exclusion is a window and
+#: not the whole upper sixth of the tier: on a 5 min tier the upper sixth is 50 s wide, so excluding it
+#: would drop a genuine 280 s hit and promote 40 s jitter into a ``short-lived`` verdict.
+#: The floor is 10 s because the gap is send-to-send (``prompt_cache_clock`` measures from
+#: ``attempt["sent_at"]``, so the keep-alive's own round trip cancels), which leaves only the timer's
+#: wake slack under load — and a leaked artefact re-poisons ``longest_hit`` for good, while a genuine
+#: hit discarded near the fire moment only leaves the bound where it already was.
+_REPLAY_WINDOW_SHARE = 0.02
+_REPLAY_WINDOW_MIN_SECONDS = 10.0
 #: A hit whose write matches its read within this share re-wrote the very prefix it read (Gemini on Nous:
 #: read 8,582 and write 8,582 on every call), not a new tail of a different size.
 _SAME_PREFIX_SHARE = 0.05
@@ -171,7 +186,7 @@ def observe(*, provider: str, base_url: str, model: str, explicit: bool, read: i
                 # different entry). Recording it as the "longest hit" makes ``longest_hit < g < tier_s``
                 # unsatisfiable forever and silently kills the route's learned lifetime, so only genuine
                 # in-lifetime hits raise the lower bound.
-                if gap_s is not None and (tier_s is None or gap_s < tier_s):
+                if gap_s is not None and not replay and (tier_s is None or gap_s < tier_s):
                     _push(entry, "hit_gaps", gap_s)
                     entry["longest_hit"] = max(float(entry.get("longest_hit") or 0.0), round(gap_s, 1))
                 if replay and abs(write - read) <= _SAME_PREFIX_SHARE * read:
@@ -201,15 +216,22 @@ def _entry(key: str, now: float) -> dict[str, Any]:
 def learned_lifetime(entry: dict[str, Any], tier_s: float) -> Optional[float]:
     """The shortest miss gap past the longest hit ever seen and under the tier, when >= 2 such misses
     from >= 2 sessions agree; else None."""
-    longest_hit = max([float(entry.get("longest_hit") or 0.0), *(entry.get("hit_gaps") or ())])
-    # Ignore a hit recorded at/after the tier: a store written by an older build (or before the
-    # write-side guard) can carry ``longest_hit >= tier_s``, which no miss gap can ever exceed while
-    # staying under the tier — learning would be dead for the route forever. Such a hit is not a real
-    # in-lifetime read, so it must not set the lower bound.
-    if longest_hit >= tier_s:
-        longest_hit = max([g for g in (entry.get("hit_gaps") or ()) if g < tier_s] or [0.0])
+    # A hit on the warmer's own fire moment is indistinguishable from the keep-alive refresh it sent,
+    # and one past the tier is an artefact outright: neither is a genuine in-lifetime read, so neither
+    # sets the lower bound. The exclusion is a WINDOW around that moment, not the whole upper sixth of
+    # the tier: the fire moment is deterministic (``cache_warming_delay_s``), but the upper sixth is
+    # 50 s wide on a 5 min tier, and discarding it there drops a genuine 280 s hit so that 40-45 s
+    # jitter becomes the learned lifetime -- which reads as ``short-lived`` and switches warming off
+    # for a cache that is really fine. The window still heals legacy stores, whose keep-alive hits sit
+    # within a second of the fire moment (1500.0 and 1500.6 on an 1800 s tier).
+    from agent.prompt_cache_lifecycle import cache_warming_delay_s
+
+    delay = cache_warming_delay_s(tier_s) or tier_s * 5 / 6
+    window = max(_REPLAY_WINDOW_MIN_SECONDS, tier_s * _REPLAY_WINDOW_SHARE)
+    seen_hits = [float(entry.get("longest_hit") or 0.0), *(entry.get("hit_gaps") or ())]
+    longest_hit = max([g for g in seen_hits if g < tier_s and abs(g - delay) > window] or [0.0])
     gaps = list(entry.get("miss_gaps") or ())
-    keep = [longest_hit < g < tier_s for g in gaps]
+    keep = [g >= MIN_MISS_GAP_SECONDS and longest_hit < g < tier_s for g in gaps]
     early = [g for g, k in zip(gaps, keep) if k]
     if len(early) < MIN_SAMPLES or _sessions(entry, "miss_gaps", keep) < MIN_SAMPLES:
         return None
