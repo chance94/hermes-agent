@@ -14,6 +14,7 @@ import {
   stopVoicePlayback,
   takeVoicePlaybackInterrupted
 } from '@/lib/voice-playback'
+import { fileWidgetTurnMarker } from '@/lib/widget-turn-marker'
 import {
   $composerAttachments,
   type ComposerAttachment,
@@ -1432,6 +1433,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         const recoverStoredSessionId = targetStoredSessionId
 
         try {
+          // Tell the widget plugin which reader is asking before the turn lands: this app draws no
+          // widget directives, so the reply comes back as each widget's fallback_text.
+          await fileWidgetTurnMarker(requestGateway, sessionId, prepared.text)
+
           const submitted = withSessionNotFoundResume<SubmitReceipt>(
             sessionId,
             recoverStoredSessionId,
